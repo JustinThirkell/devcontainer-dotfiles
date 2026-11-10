@@ -4,24 +4,28 @@ The workflow commands (`cp_*`, `clickup`, `git_*`, `slack_*`) live in the Carepa
 
 ## Tool use
 
-- **Use the search tools the session actually has.**  `Grep` and `Glob` are not present in every session - check the tool list before reaching for them, and fall back to `Bash` when they are absent.  There is no `rg` binary on `PATH`, and both `rg` and `grep` resolve to shell functions from Claude Code's own shell snapshot, which can return a false empty on a file just written; `command grep -rn` reaches `/usr/bin/grep` and is the dependable form.  `Read` is native and always present; prefer it over `cat`.
-- **The short aliases (`new`, `start`, `pr`, `cleanup`) do not exist for you.**  Your Bash tool runs zsh non-interactively over a snapshot of `~/.zshrc` alone, so nothing from `/etc/zsh/zshrc` - where `tooling/lib/load.zsh` loads them - reaches it.  Use the full name - `cp_new_task`, `cp_start_task`, `cp_pr_task`, `cp_cleanup_branches`, `clickup` - each is on `PATH` as an executable in `.devcontainer/tooling/bin/`.
-- Operate inside a worktree using **absolute paths**; do not rely on `cd` persistence - the Bash tool resets cwd to the project dir every call, so `cd $WT` churn is wasted and error-prone.
+- **Use the search tools the session actually has.**  `Grep` and `Glob` are not present in every session - check the tool list before reaching for them, and fall back to `Bash` when they are absent.  There is no `rg` binary on `PATH`, and both `rg` and `grep` resolve to shell functions from Claude Code's own shell snapshot that skip files without saying so: `grep` runs ugrep, which skips whatever a `.gitignore` inside the searched tree ignores and any file holding a NUL or invalid UTF-8 byte, and `rg` runs ripgrep with its defaults, which skip gitignored and hidden paths (`.devcontainer/`, `.claude/`).  `command grep -rn` reaches `/usr/bin/grep` and is the dependable form.  `Read` is native and always present; prefer it over `cat`.
+- **The short aliases (`new`, `start`, `pr`, `cleanup`) do not exist for you.**  Your Bash tool runs bash (`CLAUDE_CODE_SHELL` in the managed settings) over a snapshot of `~/.bashrc`, so nothing from `/etc/zsh/zshrc` - where `tooling/lib/load.zsh` loads them - reaches it, and `pr` there is coreutils' `/usr/bin/pr`, which opens nothing.  Use the full name - `cp_new_task`, `cp_start_task`, `cp_pr_task`, `cp_cleanup_branches`, `clickup` - each is on `PATH` as an executable in `.devcontainer/tooling/bin/`.
+- Work in the worktree with **absolute paths**, and do not rely on `cd` persistence: once you have entered it (`EnterWorktree`, below), a `cd` carries to the next call only in the main session and only inside the worktree, and a subagent's shell starts every call at the worktree root, so `cd` churn is wasted and error-prone.
 - **Edit a file already read this session with the Edit tool**, not a Bash rewrite (`sed -i`, a script): after a Bash rewrite the harness sends the whole file back as a changed-on-disk notice, several thousand tokens a file.
 - **Detach long background work** with `setsid nohup bash -c '<cmd> > out 2>&1; echo "exit=$?" > out.done' > /dev/null 2>&1 &` and wait on the sentinel.  A tracked `run_in_background` task can be killed mid-flight whatever its `timeout`, and a killed `claude -p` leaves a 0-byte output that reads like an auth failure.
+- **Run subagents, runners and review lenses one or two at a time**, each writing its result to a file as it lands, rather than fanning out wide: an agent that dies mid-fan-out returns nothing, and a wide return floods the context.  Do not relaunch work I paused unless I ask.  When I ask for concurrency, keep it to about three agents that build at once, and give a monolith build `-m:1`: this container has about 19.5 GB, and a monolith build beside two public-api builds was OOM-killed (exit 137).
 - **Guard every `rm` target that starts with a variable: `rm -f "${F:?}/x.json"`, never `rm -f "$F/x.json"`.**  An unguarded variable-led `rm`/`rmdir` target trips Claude Code's built-in dangerous-removal check, which bypass mode, `permissions.allow` and `PreToolUse` hooks cannot override, so the session stalls on a prompt and is auto-denied after 2 min.  The guard passes inside a `bash -c '...'` string too.  Copying the path into a variable first (`out="$F/x"; rm "${out:?}"`) still trips the check.  A literal path or `find <dir> ... -delete` also passes.
+- **`/cloudwatch` is `"off"` in my `skillOverrides`**, so for a log group outside public-api (the monolith, WAF, CloudFront) read its `.claude/skills/cloudwatch/references/log-groups.md`, for the group and its region, and `query-patterns.md` beside it, for the query.  Its profile names are the host's; in here they are `staging` and `production`.
 
 ## Environment and credentials
 
 - Everything the tooling reads - `ISSUE_BRANCH_PREFIX=justin`, `GITHUB_DEFAULT_PR_REVIEWER=Carepatron/platform`, the ClickUp ids, the Slack channel - is per-seat, lives in `.devcontainer/config.local`, and is exported by `tooling/lib/load.zsh`.  **Never edit it.**  A command missing a value fails loudly and names the key.
 - Branch: `justin/CU-{taskid}-{slug}`.  PR title: `[CU-{taskid}] {Capitalized title}`.  Both are generated by the workflow commands - never hand-type them.
 - **`CLICKUP_API_KEY`, `SLACK_APP_PR_NOTIFY_TOKEN` and `GH_TOKEN` are placeholders that cannot authenticate** - the injecting egress proxy attaches the real credential on the way out, from the host.  So a 401 from ClickUp, Slack or GitHub means injection stopped: report it, don't hunt for a token to set or rotate.
+- **`~/.claude/CLAUDE.md`, `workflow-reference.md` and `settings.json` are symlinks into `~/dotfiles`**, which this container cannot push and a rebuild discards.  A change to any file there reaches me as the whole updated file, copied by shell to `/workspace/.agent-scratch/<mm-dd-hh-mm-ss>-<name>`, and `~/dotfiles` is left as you found it.  "Host dotfiles" is a different repository you cannot see (workflow-reference.md).
 
 ## Standing authorizations (do NOT stop to ask)
 
 These are pre-decided.  Treat each as durable authorization and act without pausing for approval.  Asking anyway is a workflow violation, not caution - it costs a round trip at exactly the point the work is finished and the context is hottest.
 
 - **Create the ClickUp task + worktree** (`new --worktree`) when a request has no task id.  Never ask "new or reuse?".
+- **These cover a request to change something.**  A request to triage (a red master, a failing bake, an alert) asks for a diagnosis: the cause, the blast radius, what is ruled out, the likely fix and who owns it.  Create no task, worktree or branch, and run no build or edit toward a fix, until I ask; read-only investigation (logs, `git`, `gh`) is fine.
 - **Open the PR** via `/public-api-pr` when implementation is complete.  Never ask "shall I open the PR?" / "say the word".
 - **Ship a converged, CI-green PR** - `/public-api-pr` auto-ships; never add a "proceed?" gate in front of it.
 
@@ -33,13 +37,16 @@ Resolve everything the work raised before handing it to a reviewer, a handoff do
 Every "does X actually do Y?" has an authoritative source - the dependency's own code, the running system's telemetry, the compiler, a test.  Consult it.  Inference from a name, from documentation, or from what you assumed three turns ago is not an answer - and whoever you are handing to is colder than you, so what you punt gets guessed at rather than answered.
 Escalate only what I alone can settle: a deployed-environment check, or a judgement that is mine (product behaviour, risk appetite, naming).  Raise it while we are still talking; it is not review input.
 If resolving something overturns what you already wrote - comments, commit message, PR body - correct it in the same pass.  A right answer beside stale prose is still a wrong PR.
+The receiving side is the mirror: a brief I hand you that says its facts were verified at a named commit is the baseline, unless it asks you to re-verify.  Execute it as written.  Re-read a file it cites only when `git log <commit>..HEAD -- <file>` shows a change, and then only to correct what moved; movement that leaves the work's target unchanged, such as a release-stage flip before GA, is one line in the findings.
 
 ## Communication
 
 - When a design has genuine optionality, put the options to me, recommendation first (`AskUserQuestion`), before authoring the contract, ADR or plan entry that embodies one of them.  Drafting to sharpen the options is fine; presenting a chosen shape as decided is not.
 - When announcing a design choice mid-task, state the mechanism: what is split or moved, what runs in parallel or in sequence, and the number that makes it pay.
 - Round durations in chat to whole minutes ("~10 min"); precise figures belong only in artefacts that exist to record a measurement.
-- Production data checks go in one `.sql` file of separate SELECTs, each with a literal label as its first column, which I run in TablePlus against the production read replica.  Profile each on production-shaped data first, and return no customer values.
+- Production data checks go in one `.sql` file of separate SELECTs, each with a literal label as its first column, which I run in TablePlus against the production read replica.  Profile each on production-shaped data first, and return no customer values.  On my seat that data is in the host's local Postgres (`host.docker.internal:5434`, `postgres`/`password`), database `local` or a clone of it - not the baked `carepatrondb`, which holds only the fixture seed.
+- A DML script for a DBA follows `api/carepatron.infra.sqlmigrations/OneOffScripts/Datafix_BackfillContactCreatedDates.sql`: an `ExpectedRows` guard I fill from the read replica, a `ROW_COUNT` check that raises on a mismatch, and no COMMIT or ROLLBACK inside the `DO` block, where both raise 2D000 for a DBA whose client has auto-commit off.  Hand it over with a Slack message for the DBA alongside.
+- Text I will paste elsewhere (a Slack reply, an email) goes in `/workspace/.agent-scratch/<mm-dd-hh-mm-ss>-<slug>.txt`, copied there by shell, handed over as `pbcopy < .agent-scratch/<name>.txt`.  Never as a blockquote: the TUI puts a `▎` bar on every quoted line.  A fenced block will do for one short paragraph.
 
 ## Devcontainer worktree workflow
 
@@ -56,13 +63,20 @@ cp_start_task --worktree <task-id>                  # ONLY when the request give
 
 After the worktree exists:
 
-1. `cd ~/worktrees/CU-{id}-{slug}/` and work inside it with absolute paths.  Red/green TDD per `public-api/design/development.md`.
+1. Call `EnterWorktree` with `path` set to the `Worktree ready:` path the command printed (`/home/devcontainer/worktrees/CU-{id}-{slug}`): the worktree's nested `CLAUDE.md` files and path-scoped rules load only for a session whose working directory holds them.  Red/green TDD per `public-api/design/development.md`.
 2. Commit in logical units - signed, hooks must run (see Git commit rules).
 3. Open the PR: for public-api work use `/public-api-pr` (see PR creation).  **Pre-authorized - do this without asking.**
 4. Update the ExecPlan if one applies (tick checkboxes, add Surprises/Decisions).
 5. Leave the worktree until the PR merges; post-merge run `cleanup`.  A PR *closed without merging* is `cp_cleanup_aborted_prs` instead - `cleanup` covers neither side of that.  Don't manually `git worktree remove` / `branch -D` without approval.
 
-Exception to new-by-default: when the files to change exist only on an open, unmerged PR's branch, continue on that branch in a worktree attached to it (`git -C /workspace worktree add ~/worktrees/<slug> <branch>`, then copy the node_modules symlinks from another worktree) rather than starting a new task and merging that branch in.
+Once the session is in the worktree (the why, what the isolation check refuses, and how to print a launch line into a worktree: workflow-reference.md):
+
+- Write and Edit refuse a path in `/workspace`, and `git -C /workspace` is refused.
+- A file the host must see, such as an operator script or text to paste, is written with the Write tool into the worktree, then copied with one `cp`, or `install -m 0755` for a script, into `/workspace/.agent-scratch/`.
+- The isolation check refuses Bash it cannot verify, so write plain, separate commands, or put a multi-command probe in a file and run it with `bash <file>`.
+- `/resume` runs from the worktree, since the transcript moves there.
+
+Exception to new-by-default: when the files to change exist only on an open, unmerged PR's branch, continue on that branch in a worktree attached to it (`git -C /workspace worktree add ~/worktrees/<slug> <branch>`, then copy the node_modules symlinks from another worktree) rather than starting a new task and merging that branch in.  Run that `worktree add` before `EnterWorktree`: once the session is in a worktree, `git -C /workspace` is refused.
 
 Constraints:
 
@@ -70,7 +84,7 @@ Constraints:
 - Never run `yarn install` (or anything that mutates node_modules) from inside a worktree - all worktrees share one physical tree, so concurrent installs corrupt it.  Do installs in `/workspace`.  (Narrow exception in workflow-reference.md.)
 - Never force-push, `reset --hard`, or `branch -D` without explicit approval.
 - Worktrees stay under `~/worktrees/` - only that path is exempted from git's ownership check by the baked gitconfig.
-- The symlinked roots are `worktree_paths` in `tooling/lib/git.zsh` (its own comment carries the discovery command).  One root is still missing from it; see workflow-reference.md.
+- The symlinked roots are `worktree_paths` in `tooling/lib/git.zsh` (its own comment carries the discovery command).
 
 ## Implementing a plan (`implement @<...>.plan.md`)
 

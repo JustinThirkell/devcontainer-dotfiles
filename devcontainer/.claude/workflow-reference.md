@@ -12,6 +12,14 @@ A placeholder has to be *present* because each of these tools refuses to send a 
 
 The practical rule for an agent: a 401 from any of the three is an infrastructure fault to report, not a credential to chase.  There is nothing in the container to rotate, and nothing to set.
 
+## Dotfiles: two repositories, and changes reach them through me
+
+`~/dotfiles` is `justinthirkell/devcontainer-dotfiles`, cloned at container creation by `.devcontainer/scripts/setup-dotfiles.sh`.  Besides its own `install.sh`, README and editor configuration, it holds `devcontainer/`: the shell and terminal setup (`.zshrc`, `.zsh/`, `.p10k.zsh`, `.tmux.conf`) and the files `~/.claude/` links to (`CLAUDE.md`, `workflow-reference.md`, `settings.json`, `ccusage-statusline.sh`).  The container cannot push it, because the proxy's PAT is fine-grained to Carepatron-App, and the checkout is on the container overlay, so an unpushed change dies with a rebuild.
+
+So a change to a file there reaches me as the whole updated file, not a patch or a sync script.  Edit in place as a scratchpad if that helps, `cp` the result to `/workspace/.agent-scratch/<mm-dd-hh-mm-ss>-<name>`, check it (`zsh -n` for shell), then `git -C ~/dotfiles checkout -- <path>`, and tell me the path and the hunks.  When a brief explicitly asks for a personal-file edit, edit the link's target instead and report it as an uncommitted change in `~/dotfiles`.
+
+A second dotfiles repository lives only on my Mac: a topical layout whose `cp/*.zsh` files wrap the tooling for the host.  It is invisible from here.  When I say "host dotfiles", work only from what I paste, and say so in anything written about it.  On the host, `/workspace` is `~/dev/cp/Carepatron-App`, and host worktrees go under `CP_WORKTREE_ROOT`.
+
 ## Worktree: why the node_modules symlinks are needed
 
 A fresh worktree under `~/worktrees/...` has no node_modules of its own, for two different reasons:
@@ -23,17 +31,21 @@ The `--worktree` symlinks point the worktree at the same files `/workspace` uses
 
 `git_worktree_for_task_branch` treats a missing source as fatal and refuses rather than half-wiring, because a worktree short of one link fails later inside yarn or eslint against a state file rather than against the link.  On failure it prints the exact `mkdir -p && ln -s` for each one it could not create.
 
-**`ui/types/carepatron-api/node_modules` is still missing from `worktree_paths`** even though it exists under `/workspace`, so the openapi-typegen failure above is live.  It bites on any commit that stages `openapi/**` - which includes merging an `origin/master` that moved `openapi/carepatron-api-v1.json`, not just deliberate openapi work.  Link it by hand after creating a worktree, or add it to the list:
-
-```bash
-ln -s /workspace/ui/types/carepatron-api/node_modules "$WT/ui/types/carepatron-api/node_modules"
-```
-
 ## Worktree: the never-`yarn install`-in-a-worktree rule (concurrency, not isolation)
 
 All worktrees and `/workspace` share ONE physical node_modules tree (via symlinks + bind mount).  Two installs racing - `/workspace` + a worktree, or two worktrees - would corrupt it.  Do installs in `/workspace`, never concurrently with another session.  Narrow exception: when the install must pick up a `.yarnrc.yml` / `package.json` change that exists only on the worktree's branch (e.g. testing a `supportedArchitectures` addition pre-merge) - confirm no other session is active and run it from the worktree once.
 
 `~/worktrees/` is per-devcontainer-instance state and is not in dotfiles.  It is also not merely a convention: the baked `settings/gitconfig-system` exempts `~/worktrees/*` from git's ownership check and scopes fsmonitor to the gitdirs underneath it, and neither entry matches by prefix - so a worktree created anywhere else is refused on any ownership hiccup while the checkout beside it is fine.  `CP_WORKTREE_ROOT` exists to move it on a host seat, which has no baked gitconfig to disagree with; it is unset in the container and should stay that way.
+
+## Worktree: entering it, and what that changes
+
+Claude Code loads a nested `CLAUDE.md` or a path-scoped rule only for files under the session's working directory, so a session launched in `/workspace` that edits a worktree by absolute path never loads the worktree's own.  `EnterWorktree` with the worktree's `path` moves the session into it: those files load as it reaches the paths they cover, every Bash call starts in the worktree, and the transcript moves to the worktree's project directory, which is why `/resume` runs from there.
+
+With it comes an isolation check that guards the repository's other checkouts.  Write and Edit refuse a path in `/workspace` or in another worktree, and `git -C /workspace` is refused; a plain shell write into `/workspace` (`cp`, `install`) passes, and so does `git -C` into another repository, such as `~/dotfiles`.  So a file the host must see takes two steps: the worktree is not on the host's bind mount, and the Write tool cannot reach the part that is.
+
+The check also refuses a Bash command in which it cannot rule out git running against another checkout, among them a function definition, a `{ }` group, `zsh -c`, `xargs` or `find -exec` running `command`, arithmetic on a variable's value, an awk program with `|` after `print` or `printf`, and a heredoc into `/workspace` whose body holds `$`, backticks or braces.  Most refusals come at once and name the construct.  The generic one, "too complex to verify that it stays inside the worktree", can first wait on an approval prompt, which stalls a background agent until I answer; split such a command into plain, separate ones.  `bash <file>` passes when the check can parse the file, which is why a multi-command probe goes in a file.
+
+A launch line printed for me to paste, such as `/public-api-pr`'s for Session B, starts `cd ~/worktrees/CU-<id>-*` rather than the full path.  The full name is long enough that my terminal wraps it, and the wrapped paste arrives with a space injected mid-path; the task id alone is unique, because ClickUp ids are unique across the workspace.
 
 ## Worktree: why `new --worktree` is the default (never ask "new or reuse?")
 
